@@ -1,0 +1,12 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+*.session
+*.session-journal
+*.sqlite3
+__pycache__/
+.venv/
+*.zip
+README*.md
