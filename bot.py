@@ -7760,6 +7760,28 @@ def eg_check_late_reply(bot, bc_id, message, owner_id):
     task.add_done_callback(_eg_tasks.discard)
 
 
+async def _eg_fetch_avatar(bot, user_id):
+    """Аватар для пасхалки: сначала фото из профиля, затем фото из get_chat."""
+    try:
+        data = await asyncio.wait_for(_download_profile_photo(bot, user_id), timeout=12)
+        if data:
+            return data
+    except Exception as exc:
+        logger.warning("EASTER EGG: профиль фото user=%s: %s", user_id, exc)
+
+    try:
+        chat = await bot.get_chat(user_id)
+        photo = getattr(chat, "photo", None)
+        if photo and photo.big_file_id:
+            tg_file = await bot.get_file(photo.big_file_id)
+            return bytes(await tg_file.download_as_bytearray())
+    except Exception as exc:
+        logger.warning("EASTER EGG: get_chat фото user=%s: %s", user_id, exc)
+
+    logger.info("EASTER EGG: аватар user=%s недоступен (скрыт настройками)", user_id)
+    return None
+
+
 async def eg_send_bottle(bot, bc_id, message, owner_id, gap_minutes):
     try:
         peer = message.from_user
@@ -7776,8 +7798,8 @@ async def eg_send_bottle(bot, bc_id, message, owner_id, gap_minutes):
             pass
 
         owner_avatar, peer_avatar = await asyncio.gather(
-            _friendlist_avatar(bot, owner_id),
-            _friendlist_avatar(bot, peer.id),
+            _eg_fetch_avatar(bot, owner_id),
+            _eg_fetch_avatar(bot, peer.id),
         )
 
         gif = await asyncio.to_thread(
@@ -7792,19 +7814,24 @@ async def eg_send_bottle(bot, bc_id, message, owner_id, gap_minutes):
         buffer = io.BytesIO(gif)
         buffer.name = "bottle.gif"
 
+        duration = _eg_human_duration(gap_minutes)
         await bot.send_animation(
             chat_id=message.chat_id,
             animation=buffer,
-            caption=f"🍾 Письмо в бутылке доплыло через {_eg_human_duration(gap_minutes)}",
+            caption=(
+                f"🍾 Пасхалка: ответ пришёл через {duration}.\n"
+                "Каково это, когда отправляешь сообщение и ждёшь ответа "
+                "спустя время? Теперь и ты знаешь."
+            ),
             business_connection_id=bc_id,
         )
 
         logger.info(
-            "EASTER EGG bottle sent | business_connection=%s chat=%s gap=%.1f мин.",
+            "EASTER EGG sent | business_connection=%s chat=%s gap=%.1f мин.",
             bc_id, message.chat_id, gap_minutes,
         )
     except Exception:
-        logger.exception("Не удалось отправить письмо в бутылке")
+        logger.exception("Не удалось отправить пасхалку")
 
 
 # ---------- рисование ----------
@@ -7830,15 +7857,13 @@ def _eg_bottle_sprite():
     return img.resize((w, h), getattr(Image, "Resampling", Image).LANCZOS)
 
 
-def _eg_background(subtitle):
+def _eg_background(subtitle=None):
     W, H, HZ = EASTER_EGG_W, EASTER_EGG_H, EASTER_EGG_HORIZON
     bg = Image.new("RGB", (W, H))
     bg.paste(_card_gradient((W, HZ), (24, 22, 62), (232, 128, 104), vertical=True), (0, 0))
     bg.paste(_card_gradient((W, H - HZ), (48, 112, 146), (10, 32, 66), vertical=True), (0, HZ))
     d = ImageDraw.Draw(bg)
     d.ellipse((410, 80, 478, 148), fill=(255, 224, 168))
-    d.text((28, 18), "ПИСЬМО В БУТЫЛКЕ", font=_spectate_font(26, True), fill=(255, 255, 255))
-    d.text((28, 52), f"Ответ через {subtitle}", font=_spectate_font(20), fill=(236, 222, 232))
     return bg
 
 
