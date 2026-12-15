@@ -714,6 +714,7 @@ def init_history_db():
     init_user_stats_db()
     init_badges_table()
     load_badges_into_memory()
+    init_easter_egg_table()
 
 
 def encrypt_existing_data():
@@ -3017,6 +3018,7 @@ KNOWN_BUSINESS_COMMANDS = (
     "time",
     "sufler",
     "ai",
+    "achivment"
 )
 
 
@@ -8546,6 +8548,23 @@ async def handle_business_message(
     )
 
     # ========================================================
+    # EASTER EGG: фиксируем сообщения владельца и ловим поздние ответы
+    # ========================================================
+    if (
+        owner_id is not None
+        and sender is not None
+        and not is_sent_by_business_bot
+        and not text.startswith(".")
+    ):
+        if is_from_business_owner:
+            _eg_last_owner_msg[(bc_id, message.chat_id)] = time.time()
+        else:
+            try:
+                eg_check_late_reply(bot, bc_id, message, owner_id)
+            except Exception:
+                logger.exception("EASTER EGG: ошибка проверки ответа")
+
+    # ========================================================
     # NEW USER NOTICE
     # Карточка отправляется только при первом сообщении
     # пользователя в рамках текущего запуска бота.
@@ -8998,7 +9017,11 @@ async def handle_business_message(
                 await send_ai_subscription_offer(message, "ai")
                 return
             await cmd_ai(message, arg)
-
+            
+        elif command == "achivment":
+            if sender.id == OWNER_ID:
+                await cmd_achivment(message, arg)
+                
         elif command == "friendlist":
             if not is_ai_subscription_active(owner_id):
                 await send_ai_subscription_offer(message, "friendlist")
