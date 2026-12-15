@@ -7659,6 +7659,356 @@ async def cmd_unclone(message):
             parse_mode="HTML",
         )
 
+# ============================================================
+# EASTER EGG: письмо в бутылке (ответ после долгой паузы)
+# ============================================================
+
+EASTER_EGG_DEFAULT_MINUTES = 5 * 60
+EASTER_EGG_MAX_MINUTES = 60 * 24 * 30
+EASTER_EGG_W, EASTER_EGG_H, EASTER_EGG_HORIZON = 720, 360, 210
+EASTER_EGG_FRAMES = 40
+EASTER_EGG_MOVE_FRAMES = 28
+EASTER_EGG_BOTTLE_START = (262, 262)
+EASTER_EGG_BOTTLE_END = (440, 262)
+EASTER_EGG_OWNER_CENTER = (145, 168)
+EASTER_EGG_PEER_CENTER = (575, 168)
+
+# (bc, chat) -> время последнего сообщения владельца (в памяти, сбрасывается при перезапуске)
+_eg_last_owner_msg = {}
+_eg_tasks = set()
+
+
+def init_easter_egg_table():
+    with sqlite3.connect(STREAK_DB) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS easter_egg_settings (
+                owner_id INTEGER PRIMARY KEY,
+                threshold_minutes INTEGER NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                updated_at REAL NOT NULL
+            )
+        """)
+        conn.commit()
+
+
+def get_easter_egg_settings(owner_id):
+    """Возвращает (порог в минутах, включена ли пасхалка)."""
+    with sqlite3.connect(STREAK_DB) as conn:
+        row = conn.execute(
+            "SELECT threshold_minutes, enabled FROM easter_egg_settings WHERE owner_id = ?",
+            (int(owner_id),),
+        ).fetchone()
+    if not row:
+        return EASTER_EGG_DEFAULT_MINUTES, True
+    return int(row[0]), bool(row[1])
+
+
+def save_easter_egg_settings(owner_id, minutes=None, enabled=None):
+    current_minutes, current_enabled = get_easter_egg_settings(owner_id)
+    if minutes is not None:
+        current_minutes = int(minutes)
+    if enabled is not None:
+        current_enabled = bool(enabled)
+    with sqlite3.connect(STREAK_DB) as conn:
+        conn.execute("""
+            INSERT INTO easter_egg_settings (owner_id, threshold_minutes, enabled, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(owner_id) DO UPDATE SET
+                threshold_minutes = excluded.threshold_minutes,
+                enabled = excluded.enabled,
+                updated_at = excluded.updated_at
+        """, (int(owner_id), current_minutes, int(current_enabled), time.time()))
+        conn.commit()
+
+
+def _eg_human_duration(minutes):
+    minutes = int(round(minutes))
+    days, rem = divmod(minutes, 1440)
+    hours, mins = divmod(rem, 60)
+    parts = []
+    if days:
+        parts.append(f"{days} д.")
+    if hours:
+        parts.append(f"{hours} ч.")
+    if mins or not parts:
+        parts.append(f"{mins} мин.")
+    return " ".join(parts)
+
+
+def eg_check_late_reply(bot, bc_id, message, owner_id):
+    """Вызывается на каждое сообщение собеседника."""
+    key = (bc_id, message.chat_id)
+    # Берём и сбрасываем метку: учитывается только первый ответ после сообщения владельца.
+    last_owner = _eg_last_owner_msg.pop(key, None)
+    if last_owner is None:
+        return
+
+    threshold, enabled = get_easter_egg_settings(owner_id)
+    if not enabled:
+        return
+
+    gap_minutes = (time.time() - last_owner) / 60
+    if gap_minutes < threshold:
+        return
+
+    task = asyncio.create_task(
+        eg_send_bottle(bot, bc_id, message, owner_id, gap_minutes)
+    )
+    _eg_tasks.add(task)
+    task.add_done_callback(_eg_tasks.discard)
+
+
+async def eg_send_bottle(bot, bc_id, message, owner_id, gap_minutes):
+    try:
+        peer = message.from_user
+        peer_name = _card_text(peer.full_name) or (
+            f"@{peer.username}" if peer.username else str(peer.id)
+        )
+
+        owner_name = "Владелец"
+        try:
+            connection = await bot.get_business_connection(bc_id)
+            if connection and connection.user:
+                owner_name = _card_text(connection.user.full_name) or owner_name
+        except TelegramError:
+            pass
+
+        owner_avatar, peer_avatar = await asyncio.gather(
+            _friendlist_avatar(bot, owner_id),
+            _friendlist_avatar(bot, peer.id),
+        )
+
+        gif = await asyncio.to_thread(
+            eg_render_bottle_gif,
+            owner_name,
+            peer_name,
+            owner_avatar,
+            peer_avatar,
+            gap_minutes,
+        )
+
+        buffer = io.BytesIO(gif)
+        buffer.name = "bottle.gif"
+
+        await bot.send_animation(
+            chat_id=message.chat_id,
+            animation=buffer,
+            caption=f"🍾 Письмо в бутылке доплыло через {_eg_human_duration(gap_minutes)}",
+            business_connection_id=bc_id,
+        )
+
+        logger.info(
+            "EASTER EGG bottle sent | business_connection=%s chat=%s gap=%.1f мин.",
+            bc_id, message.chat_id, gap_minutes,
+        )
+    except Exception:
+        logger.exception("Не удалось отправить письмо в бутылке")
+
+
+# ---------- рисование ----------
+
+def _eg_bottle_sprite():
+    S = 4
+    w, h = 84, 44
+    img = Image.new("RGBA", (w * S, h * S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+
+    def box(x0, y0, x1, y1):
+        return (x0 * S, y0 * S, x1 * S, y1 * S)
+
+    glass = (92, 186, 140, 225)
+    edge = (52, 128, 96, 255)
+    d.rounded_rectangle(box(6, 12, 62, 34), radius=11 * S, fill=glass, outline=edge, width=2 * S)
+    d.rounded_rectangle(box(58, 18, 74, 28), radius=3 * S, fill=glass, outline=edge, width=2 * S)
+    d.rounded_rectangle(box(73, 15, 81, 31), radius=3 * S, fill=(168, 112, 62, 255))
+    d.rounded_rectangle(box(16, 18, 50, 28), radius=3 * S, fill=(246, 238, 214, 255))
+    d.line(box(21, 21, 44, 21), fill=(170, 150, 120, 255), width=S)
+    d.line(box(21, 24, 38, 24), fill=(170, 150, 120, 255), width=S)
+    d.line(box(12, 16, 50, 16), fill=(255, 255, 255, 110), width=2 * S)
+    return img.resize((w, h), getattr(Image, "Resampling", Image).LANCZOS)
+
+
+def _eg_background(subtitle):
+    W, H, HZ = EASTER_EGG_W, EASTER_EGG_H, EASTER_EGG_HORIZON
+    bg = Image.new("RGB", (W, H))
+    bg.paste(_card_gradient((W, HZ), (24, 22, 62), (232, 128, 104), vertical=True), (0, 0))
+    bg.paste(_card_gradient((W, H - HZ), (48, 112, 146), (10, 32, 66), vertical=True), (0, HZ))
+    d = ImageDraw.Draw(bg)
+    d.ellipse((410, 80, 478, 148), fill=(255, 224, 168))
+    d.text((28, 18), "ПИСЬМО В БУТЫЛКЕ", font=_spectate_font(26, True), fill=(255, 255, 255))
+    d.text((28, 52), f"Ответ через {subtitle}", font=_spectate_font(20), fill=(236, 222, 232))
+    return bg
+
+
+def _eg_islands_layer(owner_name, peer_name, owner_avatar, peer_avatar):
+    W, H = EASTER_EGG_W, EASTER_EGG_H
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    sand = (222, 196, 136, 255)
+    sand_dark = (170, 140, 92, 255)
+    grass = (84, 150, 90, 255)
+
+    centers = (EASTER_EGG_OWNER_CENTER, EASTER_EGG_PEER_CENTER)
+    for cx, _cy in centers:
+        d.ellipse((cx - 130, 200, cx + 130, 282), fill=sand_dark)
+        d.ellipse((cx - 124, 194, cx + 124, 272), fill=sand)
+        d.ellipse((cx - 86, 186, cx + 86, 218), fill=grass)
+
+    for (cx, cy), name, avatar in (
+        (EASTER_EGG_OWNER_CENTER, owner_name, owner_avatar),
+        (EASTER_EGG_PEER_CENTER, peer_name, peer_avatar),
+    ):
+        initial = next((c.upper() for c in name if c.isalnum()), "?")
+        tile = _spectate_avatar_tile(avatar, 96, initial)
+        layer.alpha_composite(tile, (cx - tile.width // 2, cy - tile.height // 2))
+
+    d = ImageDraw.Draw(layer)
+    font = _spectate_font(18, True)
+    for (cx, _cy), name in (
+        (EASTER_EGG_OWNER_CENTER, owner_name),
+        (EASTER_EGG_PEER_CENTER, peer_name),
+    ):
+        text = _card_fit(d, name, font, 210)
+        x = cx - d.textlength(text, font=font) / 2
+        d.text((x + 1, 293), text, font=font, fill=(0, 0, 0, 170))
+        d.text((x, 292), text, font=font, fill=(255, 255, 255, 255))
+    return layer
+
+
+def _eg_waves(i, W, H, HZ):
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(ov)
+    for k in range(7):
+        y0 = HZ + 12 + k * 24
+        pts = [
+            (x, y0 + math.sin(x * 0.035 + i * 0.55 + k * 1.3) * 3.2)
+            for x in range(0, W + 8, 8)
+        ]
+        alpha = 70 if k % 2 == 0 else 40
+        d.line(pts, fill=(200, 230, 255, alpha), width=2)
+    return ov
+
+
+def eg_render_bottle_gif(owner_name, peer_name, owner_avatar, peer_avatar, gap_minutes):
+    W, H, HZ = EASTER_EGG_W, EASTER_EGG_H, EASTER_EGG_HORIZON
+    N = EASTER_EGG_FRAMES
+    MOVE = EASTER_EGG_MOVE_FRAMES
+
+    bg = _eg_background(_eg_human_duration(gap_minutes))
+    islands = _eg_islands_layer(owner_name, peer_name, owner_avatar, peer_avatar)
+    sprite = _eg_bottle_sprite()
+    x0, y0 = EASTER_EGG_BOTTLE_START
+    x1, y1 = EASTER_EGG_BOTTLE_END
+    px, py = EASTER_EGG_PEER_CENTER
+
+    frames, durations = [], []
+    for i in range(N):
+        frame = bg.convert("RGBA")
+        frame = Image.alpha_composite(frame, _eg_waves(i, W, H, HZ))
+        frame = Image.alpha_composite(frame, islands)
+
+        top = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        td = ImageDraw.Draw(top)
+
+        p = min(1.0, i / MOVE)
+        ease = p * p * (3 - 2 * p)
+        bx = x0 + (x1 - x0) * ease
+        by = y0 + math.sin(i * 0.9) * 4
+
+        # пена за бутылкой
+        for j in range(4):
+            fx = bx - 44 - j * 12
+            fy = by + 14 + math.sin(i * 0.8 + j) * 1.5
+            td.ellipse((fx - 4, fy - 2, fx + 4, fy + 2),
+                       fill=(235, 246, 255, max(0, 150 - j * 35)))
+
+        angle = math.sin(i * 0.7) * 7
+        rot = sprite.rotate(angle, resample=Image.BICUBIC, expand=True)
+        top.alpha_composite(rot, (int(bx - rot.width / 2), int(by - rot.height / 2)))
+
+        # волны от прибытия к острову
+        if i >= MOVE:
+            k = (i - MOVE) / max(1, N - 1 - MOVE)
+            for ring in range(2):
+                kk = min(1.0, k + ring * 0.35)
+                r = 52 + kk * 46
+                alpha = int(220 * (1 - kk))
+                if alpha > 0:
+                    td.ellipse((px - r, py - r, px + r, py + r),
+                               outline=(255, 206, 110, alpha), width=4)
+
+        frame = Image.alpha_composite(frame, top)
+        frames.append(frame.convert("RGB").quantize(colors=200))
+        durations.append(85 if i < MOVE else 110)
+
+    durations[-1] = 1800
+
+    out = io.BytesIO()
+    frames[0].save(
+        out,
+        format="GIF",
+        save_all=True,
+        append_images=frames[1:],
+        duration=durations,
+        loop=0,
+        disposal=2,
+    )
+    return out.getvalue()
+
+
+# ---------- команда .achivment (только OWNER_ID) ----------
+
+async def cmd_achivment(message, arg):
+    value = (arg or "").strip().lower()
+    minutes, enabled = get_easter_egg_settings(OWNER_ID)
+    usage = (
+        "Примеры:\n"
+        ".achivment 5h — порог 5 часов\n"
+        ".achivment 90m — 90 минут\n"
+        ".achivment 1d — сутки\n"
+        ".achivment 300 — число без буквы означает минуты\n"
+        ".achivment 1 — 1 минута (для проверки)\n"
+        ".achivment off / on — выключить / включить"
+    )
+
+    if not value:
+        state = "включена" if enabled else "выключена"
+        await reply_text(
+            message,
+            f"🍾 Письмо в бутылке: {state}.\n"
+            f"Порог: {_eg_human_duration(minutes)}.\n\n{usage}",
+        )
+        return
+
+    if value in {"off", "выкл", "выключить"}:
+        save_easter_egg_settings(OWNER_ID, enabled=False)
+        await reply_text(message, "🍾 Пасхалка выключена.")
+        return
+
+    if value in {"on", "вкл", "включить"}:
+        save_easter_egg_settings(OWNER_ID, enabled=True)
+        await reply_text(
+            message,
+            f"🍾 Пасхалка включена. Порог: {_eg_human_duration(minutes)}.",
+        )
+        return
+
+    seconds = parse_mute_duration(value)
+    if seconds is None or seconds is False:
+        await reply_text(message, "Не понял время.\n\n" + usage)
+        return
+
+    new_minutes = seconds // 60
+    if new_minutes < 1 or new_minutes > EASTER_EGG_MAX_MINUTES:
+        await reply_text(message, "Порог должен быть от 1 минуты до 30 дней.")
+        return
+
+    save_easter_egg_settings(OWNER_ID, minutes=new_minutes, enabled=True)
+    await reply_text(
+        message,
+        f"🍾 Порог пасхалки установлен: {_eg_human_duration(new_minutes)}.",
+    )
+    logger.info("EASTER EGG threshold set | minutes=%s", new_minutes)
 
 # ============================================================
 # DELETED BUSINESS MESSAGES
