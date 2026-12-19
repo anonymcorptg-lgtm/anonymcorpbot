@@ -7665,7 +7665,7 @@ async def cmd_unclone(message):
 # EASTER EGG: письмо в бутылке (ответ после долгой паузы)
 # ============================================================
 
-EASTER_EGG_DEFAULT_MINUTES = 5 * 60
+EASTER_EGG_DEFAULT_MINUTES = 3 * 60
 EASTER_EGG_MAX_MINUTES = 60 * 24 * 30
 EASTER_EGG_W, EASTER_EGG_H, EASTER_EGG_HORIZON = 720, 360, 210
 EASTER_EGG_FRAMES = 40
@@ -7751,6 +7751,10 @@ def eg_check_late_reply(bot, bc_id, message, owner_id):
 
     gap_minutes = (time.time() - last_owner) / 60
     if gap_minutes < threshold:
+        return
+
+    # Пасхалка срабатывает только с вероятностью 3% после долгой паузы.
+    if random.random() >= 0.03:
         return
 
     task = asyncio.create_task(
